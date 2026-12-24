@@ -1,0 +1,42 @@
+{
+  "name": "find-the-quote",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p web --noEmit",
+    "bundle": "node dev/bundle.ts",
+    "build": "vite build web",
+    "local": "node dev/local.ts",
+    "walk": "node test/walk.ts",
+    "deno-check": "node test/deno/run.ts",
+    "deno-check:simulated": "node test/deno/simulated.ts",
+    "test": "node --test --test-reporter=spec --test-concurrency=4 test/*.test.ts",
+    "faults": "node test/faults/run.ts",
+    "protections": "node test/protections.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.119.0",
+    "stripe": "23.4.0"
+  },
+  "devDependencies": {
+    "@fontsource-variable/newsreader": "5.3.1",
+    "@fontsource-variable/schibsted-grotesk": "5.3.1",
+    "@types/node": "22.20.5",
+    "@types/pg": "8.20.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "esbuild": "0.28.2",
+    "pg": "8.22.0",
+    "playwright-core": "1.66.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.6"
+  }
+}
