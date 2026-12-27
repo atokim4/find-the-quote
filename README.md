@@ -18,6 +18,8 @@ a day. To see the interesting part, move to Pro with "Lose the message" ticked, 
 Refund rules are written at the top of `apply_billing` in `supabase/migrations/0003_billing.sql`.
 
 ## Notices for UK subscribers
+The code and tests are here; the live demo doesn't show this part yet.
+
 From 2027 the UK asks for dated notices around subscription payments. `functions-src/lib/uk-rules.ts` works out which ones, from
 the government's "Subscription contracts" guidance (December 2026): plain functions, dates in, dates out, each rule with its
 section number. Contracts made before 1 January 2027 are outside the rules and get none.
