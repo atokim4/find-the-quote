@@ -171,6 +171,17 @@ progress { width: 12rem; height: 0.75rem; }
 .flag { color: #7a4b00; }
 .picked td { background: var(--sheet); }
 
+.terms { display: grid; gap: 0.4rem; font-size: 0.95rem; }
+.terms h3 { font-size: 1rem; margin: 0; }
+.terms ul { margin: 0; padding-left: 1.1rem; display: grid; gap: 0.35rem; }
+.letters { border-top: 1px solid var(--line); max-width: 48rem; }
+.letters details { border-bottom: 1px solid var(--line); padding: 0.7rem 0; }
+.letters summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+.letters summary time { color: var(--soft); min-width: 10rem; font-variant-numeric: tabular-nums; }
+.letters summary span { font-weight: 600; }
+.letters details > p { margin: 0.75rem 0 0; }
+.way { display: grid; gap: 0.75rem; justify-items: start; }
+
 /* pages that stand in for Stripe look like a different place on purpose */
 .stand-in { background: var(--sheet); border: 2px dashed var(--edge); border-radius: 10px; padding: 0 clamp(1rem, 4vw, 2.5rem) 2rem; max-width: 46rem; }
 .stand-in > * + * { margin-top: 1.25rem; }

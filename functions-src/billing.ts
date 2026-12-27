@@ -1,4 +1,5 @@
 import { forPerson, Refused } from "./lib/http.ts";
+import { coolingOffOffer, coolOff, setRenewal } from "./lib/leaving.ts";
 import { stopAllPayments } from "./lib/stripe.ts";
 import { syncAccount } from "./lib/sync.ts";
 import { type Deps, rpc } from "./lib/types.ts";
@@ -26,6 +27,18 @@ export const handleBilling = (req: Request, deps: Deps) =>
     if (body.action === "refresh") {
       if (!account.stripe_customer_id) return { plan: "free" };
       return { plan: (await syncAccount(deps, userId, account.stripe_customer_id, "person")).plan };
+    }
+    if (body.action === "cancel" || body.action === "keep" || body.action === "leaving" || body.action === "cool_off") {
+      const known = account.stripe_customer_id as string | null;
+      if (!known) throw new Refused(409, "no_subscription", "There is no running subscription.");
+      if (body.action === "cool_off") return coolOff(deps, userId, known);
+      if (body.action !== "leaving") {
+        await setRenewal(deps, userId, known, body.action === "keep");
+        return { done: true };
+      }
+      const { seen } = await syncAccount(deps, userId, known, "person");
+      const offer = seen && (await coolingOffOffer(deps, userId, seen));
+      return { cooling_off: offer ? { which: offer.window.which, last: offer.window.last, refund: offer.total, currency: offer.sub.currency } : null };
     }
     if (body.action !== "subscribe" && body.action !== "topup") throw new Refused(400, "bad_action", "Unknown action.");
 

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type Stripe from "stripe";
+import type { Mail } from "./outbox.ts";
 
 export type Cause = "webhook" | "sweep" | "person";
 
@@ -10,7 +11,10 @@ export interface Deps {
   /** Set when there is no Stripe key: `stripe` then talks to our own books, and this delivers the messages Stripe would send. */
   simulated: { deliver(payload: string, signature: string): Promise<number> } | null;
   embed: (text: string) => Promise<number[]>;
-  env: { webhookSecret: string; sweepSecret: string; proPrice: string; topupPrice: string; appUrl: string };
+  mail: Mail;
+  /** Seconds, like Stripe's times. */
+  now: () => number;
+  env: { webhookSecret: string; sweepSecret: string; proPrice: string; topupPrice: string; appUrl: string; noticeRulesFrom: string };
 }
 
 /** Calls a database function and throws on error, so no result is ever ignored. */

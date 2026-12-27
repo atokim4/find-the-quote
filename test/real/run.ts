@@ -25,7 +25,8 @@ const at = () => `${((Date.now() - began) / 1000).toFixed(1)}s`;
 const short = (id: string) => id.replace(/^([a-z]+(?:_test)?_).*(.{4})$/, "$1…$2");
 const stripe = new Stripe(key, { maxNetworkRetries: 1 });
 let requests = 0;
-stripe.on("response", () => requests++);
+const MOST = Number(process.env.MAX_REQUESTS ?? 1000); // the sandbox has a small allowance; stop hard before it is used up
+stripe.on("request", () => { if (++requests > MOST) { console.error(`stopped at ${MOST} requests`); process.exit(3); } });
 
 const checks: { scenario: string; what: string; ok: boolean; got: string; at: string }[] = [];
 const events: { at: string; type: string; id: string; answer: number }[] = [];
@@ -36,6 +37,7 @@ const pro = await stripe.prices.create({ unit_amount: 900, currency: "usd", recu
 const top = await stripe.prices.create({ unit_amount: 500, currency: "usd", product_data: { name: "200 extra credits" } });
 const base = makeDeps(stack, stripe);
 const deps: Deps = { ...base, env: { ...base.env, webhookSecret: secret, proPrice: pro.id, topupPrice: top.id } };
+const texts: unknown[] = [];
 const deaf = new Set<string>(); // customers whose messages we lose on purpose
 
 stack.onFunctions(async (req, name) => {
@@ -182,6 +184,43 @@ const SCENARIOS: Record<string, () => Promise<void>> = {
     const sub = (await stripe.subscriptions.list({ customer, status: "all", limit: 1 })).data[0]!;
     await p.see("account deleted: subscription cancelled at Stripe, data and login gone", async () => [r.body.state === "deleted" && sub.status === "canceled" && !(await p.account()), [r.body.state, sub.status]]);
   },
+  /** Started 14 days ago as far as Stripe is concerned, with the free period ending in a minute: the notices go by calendar days. */
+  async "dated notices"() {
+    const p = await person("dated notices");
+    const { data: made } = await deps.db.rpc("link_customer", { p_user: p.user, p_customer: (await stripe.customers.create({ payment_method: "pm_card_visa", invoice_settings: { default_payment_method: "pm_card_visa" } })).id });
+    const price = await stripe.prices.create({ unit_amount: 900, currency: "gbp", recurring: { interval: "month" }, product_data: { name: "Find the quote Pro" } });
+    const now = Math.floor(Date.now() / 1000), ends = now + 60;
+    const sub = await stripe.subscriptions.create({ customer: made as string, items: [{ price: price.id }], backdate_start_date: now - 14 * 86_400, trial_end: now + 86_400, proration_behavior: "none" });
+    await stripe.subscriptions.update(sub.id, { trial_end: ends, proration_behavior: "none" }); // in one step Stripe skips the first renewal of a backdated trial
+    const letters = async () => (await stack.sql.query("select subject, body, sent_at from public.mailbox where user_id = $1 order by sent_at, subject", [p.user])).rows as { subject: string; body: string }[];
+    const sweep = () => handleSweep(new Request("http://local/", { method: "POST", headers: { "x-sweep-secret": SWEEP_SECRET } }), deps);
+    const has = (n: number, subject: RegExp) => async (): Promise<[boolean, unknown]> => { const l = await letters(); return [l.length === n && subject.test(l.at(-1)!.subject), l.map((x) => x.subject)]; };
+    await p.see("free period running: Pro, reminder planned", async () => { const n = await stack.sql.query("select 1 from public.notices where user_id = $1 and kind = 'reminder' and status = 'planned'", [p.user]); return [(await p.account()).subscription_status === "trialing" && n.rows.length > 0, n.rows.length]; });
+    await sweep();
+    await p.see("reminder sent before the first payment", has(1, /^Reminder: £9 will be taken/), 2);
+    await sleep(Math.max(0, ends * 1000 - Date.now()) + 10_000);
+    let invoice: Stripe.Invoice | undefined;
+    for (let i = 0; i < 9 && !invoice; i++) {
+      invoice = (await stripe.invoices.list({ customer: made as string, limit: 3 })).data.find((x) => x.billing_reason === "subscription_cycle");
+      if (!invoice) await sleep(15_000);
+    }
+    if (!invoice) throw new Error("Stripe opened no renewal invoice in time");
+    await stripe.invoices.finalizeInvoice(invoice.id!);
+    await stripe.invoices.pay(invoice.id!).catch((e) => { if (!/already paid/i.test(e.message)) throw e; });
+    await p.see("first payment taken: Pro, active, credits", async () => { const a = await p.account(), g = await p.grants(); return [a.subscription_status === "active" && g.length === 1, [a.subscription_status, g.length]]; });
+    await sweep();
+    await p.see("cooling-off notice after the payment", has(2, /^You can cancel .* get money back/), 2);
+    const cancel = await p.post(handleBilling, { action: "cancel" });
+    await p.see("cancelled in the app: end notice at once, still Pro", async () => { const l = await letters(), a = await p.account(); return [cancel.status === 200 && l.length === 3 && l.some((x) => /subscription ends on/.test(x.subject)) && a.plan === "pro" && !!a.cancels_at, [l.map((x) => x.subject), a.plan]]; }, 3);
+    const out = await p.post(handleBilling, { action: "cool_off" });
+    const at_stripe = await stripe.subscriptions.retrieve(sub.id);
+    const charge = (await stripe.paymentIntents.list({ customer: made as string, limit: 1, expand: ["data.latest_charge"] })).data[0]!.latest_charge as Stripe.Charge;
+    await p.see("cooling-off cancellation: ended at Stripe, one day kept, the rest refunded, notice sent", async () => { const l = await letters(), a = await p.account(); return [out.status === 200 && at_stripe.status === "canceled" && charge.amount_refunded === out.body.refunded && out.body.refunded === 871 && l.length === 4 && l.some((x) => /subscription ended on/.test(x.subject)) && a.plan === "free", [out.body, at_stripe.status, charge.amount_refunded, l.map((x) => x.subject), a.plan]]; }, 3);
+    await sleep(4000); // the rest of Stripe's messages
+    await sweep();
+    await p.see("another run of the timer sends nothing more", async () => { const l = await letters(); return [l.length === 4, l.length]; }, 1);
+    texts.push(...(await letters()));
+  },
   async "customer portal"() {
     const p = await person("customer portal");
     await p.pay("topup");
@@ -195,7 +234,7 @@ await Promise.all(chosen.map(([name, run]) => run().catch((e) => checks.push({ s
 await sleep(1500);
 listen.kill("SIGINT");
 const wrongAnswers = events.filter((e) => e.answer !== 200 && e.answer !== 0);
-const report = { date: new Date().toISOString(), stripeApi: Stripe.API_VERSION, seconds: Math.round((Date.now() - began) / 1000), requests, checks, events };
+const report = { date: new Date().toISOString(), stripeApi: Stripe.API_VERSION, seconds: Math.round((Date.now() - began) / 1000), requests, checks, events, letters: texts };
 if (process.argv[2]) writeFileSync(process.argv[2], `${JSON.stringify(report, null, 2)}\n`);
 for (const c of checks) console.log(`${c.ok ? "ok  " : "BAD "} ${c.at.padStart(7)}  ${c.scenario}: ${c.what}${c.ok ? "" : `  got ${c.got}`}`);
 console.log(`${events.length} messages from Stripe, ${wrongAnswers.length} not answered 200 | ${requests} API requests | ${report.seconds} s`);

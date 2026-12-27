@@ -4,10 +4,10 @@ export interface Protection {
   file: string;
   find: string;
   instead: string;
-  suite: "credits" | "billing" | "access" | "deletion" | "demo" | "configure";
+  suite: "credits" | "billing" | "access" | "deletion" | "demo" | "configure" | "notices";
   test: string;
 }
-const C = "supabase/migrations/0002_credits.sql", B = "supabase/migrations/0003_billing.sql", S = "supabase/migrations/0001_schema.sql", D = "supabase/migrations/0004_demo.sql";
+const C = "supabase/migrations/0002_credits.sql", B = "supabase/migrations/0003_billing.sql", S = "supabase/migrations/0001_schema.sql", D = "supabase/migrations/0004_demo.sql", N = "supabase/migrations/0006_notices.sql";
 const p = (name: string, file: string, find: string, instead: string, suite: Protection["suite"], test: string): Protection => ({ name, file, find, instead, suite, test });
 
 export const PROTECTIONS: Protection[] = [
@@ -48,13 +48,13 @@ export const PROTECTIONS: Protection[] = [
   p("login is checked", "functions-src/lib/http.ts", `if (error || !data.user) throw new Refused(401, "signed_out", "Sign in first.");`, "if (error || !data.user) return {};", "access", "the AI function refuses missing, made-up and expired logins"),
   p("account stories are private", B, "if p_user is distinct from auth.uid() and not public.is_admin() then", "if false then", "access", "Bob can't read Ann's account story or the admin list; an admin can"),
 
-  p("payments stop before anything is deleted", "functions-src/lib/deletion.ts", "if (job.stripe_customer_id) await stopAllPayments(deps.stripe, job.stripe_customer_id);", "void stopAllPayments;", "deletion", "deleting cancels the subscription, then removes the data and the login"),
+  p("payments stop before anything is deleted", "functions-src/lib/deletion.ts", "await stopAllPayments(deps.stripe, job.stripe_customer_id);", "void stopAllPayments;", "notices", "deleting the account sends the end notice before the data goes"),
   p("data waits for the cancel", B, "raise exception 'The subscription has to be cancelled first.';", "null;", "deletion", "data can't be deleted while the subscription may still be running"),
   p("the sweep resumes deletions", "functions-src/sweep.ts", "await continueDeletion(deps, job);", "void continueDeletion;", "deletion", "a crash after the data is gone still removes the login later"),
   p("a closing account can't spend", C, "if not found or a.closing then return jsonb", "if not found then return jsonb", "deletion", "if Stripe is down nothing is deleted yet, the account is closed, and the sweep finishes it"),
   p("open checkout pages are closed", "functions-src/lib/stripe.ts", "for (const s of open.data) {", "for (const s of [] as typeof open.data) {", "deletion", "an open checkout page is closed, so nobody pays for a deleted account"),
   p("a subscription cancelled twice is no error", "functions-src/lib/stripe.ts", "if (!missing(error)) throw error; // we listed", "throw error; // we listed", "deletion", "two cancellations at the same moment don't get in each other's way"),
-  p("late payments of deleted people are cancelled", "functions-src/lib/sync.ts", `if (result.state === "gone" || result.closing) await stopAllPayments(deps.stripe, customer);`, "void stopAllPayments;", "deletion", "a payment that slips in after the deletion is cancelled when its message arrives"),
+  p("late payments of deleted people are cancelled", "functions-src/lib/sync.ts", "await stopAllPayments(deps.stripe, customer);\n      return result;", "void stopAllPayments;\n      return result;", "deletion", "a payment that slips in after the deletion is cancelled when its message arrives"),
 
   p("new accounts per hour are capped", D, "where h.n < s.signups_per_hour", "", "demo", "new accounts per hour are capped for everybody, and deleting one makes no room"),
   p("the simulated books refuse a second change to the same thing", D, "where id = r.id and version = r.version", "where id = r.id", "demo", "one simulated checkout page can only be paid once, also from two tabs"),
@@ -74,4 +74,23 @@ export const PROTECTIONS: Protection[] = [
   p("checkouts of closing accounts are closed", "functions-src/billing.ts", "if (!still.data || still.data.closing) {", "if (false) {", "billing", "a checkout page made while the account is being deleted is closed again"),
   p("the clean-up never waits for a locked row", D, "interval '1 day' for update skip locked);", "interval '1 day' for update);", "demo", "clearing old answers skips a row somebody else is changing instead of waiting for it"),
   p("live Stripe keys are refused", "functions-src/lib/stripe.ts", "/^[a-z]+_test_/", "/^[a-z]+_/", "configure", "only Stripe test keys are accepted, of every kind"),
+
+  p("a notice is claimed by one timer at a time", N, "  where n.id = (select c.id from public.notices c where c.user_id = p_user and c.send_at <= to_timestamp(p_now)\n      and (c.status = 'planned' or (c.status = 'sending' and c.claimed_until < to_timestamp(p_now)))\n    order by c.send_at, c.kind limit 1 for update skip locked)", "  where n.id = (select c.id from public.notices c where c.user_id = p_user and c.send_at <= to_timestamp(p_now)\n      and c.status in ('planned', 'sending') order by c.send_at, c.kind limit 1)", "notices", "two timers at once send a notice once"),
+  p("a dead timer's notice is taken over", N, "(c.status = 'planned' or (c.status = 'sending' and c.claimed_until < to_timestamp(p_now)))\n    order by", "c.status = 'planned'\n    order by", "notices", "a timer that dies after handing the notice over: the next one hands it over under the same id and it stays one"),
+  p("the mail interface keeps one of two", "functions-src/lib/outbox.ts", `const { error } = await db.from("mailbox").upsert({ id: m.id,`, `await db.from("mailbox").insert({ id: crypto.randomUUID(), user_id: m.userId, subject: m.subject, body: m.text, sent_at: new Date(m.at * 1000).toISOString() });\n    const { error } = await db.from("mailbox").upsert({ id: m.id,`, "notices", "a timer that dies after handing the notice over: the next one hands it over under the same id and it stays one"),
+  p("what is no longer owed is dropped", N, "and concat_ws(' ', n.subscription_id, n.kind, n.about) <> all (v_keys)", "and false", "notices", "cancel in the account: no question, no email address, the notice comes at once, planned reminders go"),
+  p("Stripe is asked before a due reminder goes out", "functions-src/sweep.ts", `if (!fresh.has(person.user_id)) await syncAccount(`, "if (false) await syncAccount(", "notices", "a due reminder is checked against Stripe also when the timer has no turn left for the account"),
+  p("an older reading plans nothing", N, "where user_id = p_user and sync_ticket = p_ticket for update", "where user_id = p_user for update", "notices", "a reading of Stripe that is older than the one applied plans nothing"),
+  p("a free period is not a renewal", "functions-src/lib/notices.ts", `s.status !== "trialing" && `, "", "notices", "a free period whose current period starts later than the trial, as Stripe reports it for a backdated subscription, is not a renewal"),
+  p("contracts from before the rules get nothing", "functions-src/lib/notices.ts", `if (s.status.startsWith("incomplete") || day(s.start) < rulesFrom) continue;`, `if (s.status.startsWith("incomplete")) continue;`, "notices", "a contract made before 2027 gets none of them"),
+  p("an unfinished refund is finished by the timer", "functions-src/sweep.ts", "await finishLeaving(deps, job as Leaving);", "void finishLeaving;", "notices", "the refund is finished by the timer when Stripe fails halfway"),
+  p("nothing is kept without a cooling-off notice", "functions-src/lib/leaving.ts", `notice?.kept !== "used_days"`, `false`, "notices", "after a trial: a share for the used days stays, the rest goes back; without the notice everything goes back"),
+  p("a promised refund goes back before the account goes", "functions-src/lib/deletion.ts", "await finishOpenLeavings(deps, job.user_id);", "void finishOpenLeavings;", "notices", "deleting the account while a cooling-off refund is unfinished: the money still goes back"),
+  p("no more is asked back than is left", "functions-src/lib/leaving.ts", "Math.min(r.amount, latest_charge.amount - latest_charge.amount_refunded)", "r.amount", "notices", "a part refunded by hand while the cooling-off refund waits: the rest goes back, no more"),
+  p("a payment taken meanwhile goes back", "functions-src/lib/leaving.ts", "[...job.refunds, ...(await paidMeanwhile(deps, job))]", "(void paidMeanwhile, job.refunds)", "notices", "a payment taken while the cooling-off cancellation could not reach Stripe goes back too"),
+  p("a declined subscription ends at once", "functions-src/lib/leaving.ts", "if (!renews && unpaid(sub))", "if (false && unpaid(sub))", "notices", "cancelling after a declined card ends it at once and stops further tries; the notice promises no Pro"),
+  p("a notice is dated by the day it got through", "functions-src/lib/outbox.ts", "p_sent: accepted }", "p_sent: accepted - 864000 }", "notices", "a cooling-off notice that only gets through ten days late carries that day and gives 14 days from it"),
+  p("a changed price is told again", N, "if found and v_told <> (r.facts ->> 'price')::bigint then", "if false then", "notices", "the price changes while a reminder is stuck, and again after it went out: the last word is the right price"),
+  p("a needless reminder does not count as missed", N, "coalesce((p_until ->> n.subscription_id)::bigint > (n.facts -> 'when' ->> 'at')::bigint, true)", "true", "notices", "a missed reminder is counted in the timer's report; one that a lost cancellation made needless is not"),
+  p("an overtaken timer looks again", "functions-src/lib/sync.ts", `if (planned === "stale") continue;`, "void planned;", "notices", "a timer overtaken by a newer reading looks again instead of sending from the old plan"),
 ];

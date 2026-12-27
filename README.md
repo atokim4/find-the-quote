@@ -17,6 +17,27 @@ a day. To see the interesting part, move to Pro with "Lose the message" ticked, 
 
 Refund rules are written at the top of `apply_billing` in `supabase/migrations/0003_billing.sql`.
 
+## Notices for UK subscribers
+From 2027 the UK asks for dated notices around subscription payments. `functions-src/lib/uk-rules.ts` works out which ones, from
+the government's "Subscription contracts" guidance (December 2026): plain functions, dates in, dates out, each rule with its
+section number. Contracts made before 1 January 2027 are outside the rules and get none.
+
+- The notices are planned from what Stripe says, written down once each, and sent by the timer. A cancelled or changed
+  subscription drops or moves what hasn't gone out. A timer that dies leaves nothing out and sends nothing twice, as long as
+  the mail service accepts a repeated id only once.
+- There is no mail service here. A notice lands on the billing page, which also has the way out: one button to stop the next
+  payment, one to use the 14-day right and get money back.
+- Three things are ours, not the guidance's: reminders go out 7 days ahead (`settings.reminder_days`), the extra one before a yearly
+  renewal 30 days ahead, and a cooling-off refund keeps a share for the days used, unless `settings.cooling_off_refund` says
+  `nothing`. In the first 14 days everything goes back, because the app doesn't ask for the consent that keeping a share needs.
+- After a declined card there is no paid time to keep, so cancelling here ends the subscription at once.
+- If the price changes after a reminder went out, a second one names the new price. A reminder that could not go out in time is
+  counted as `notices_missed` in the timer's answer, for a person to look into.
+- Not covered: the full pre-contract information (Annex B: business address, complaints and so on) and the pointer to it that Annex A asks for, discount coupons, goods, and
+  one-off bank holidays.
+
+This is one developer's reading of the text. Have an adviser confirm the wording and the dates before you rely on them.
+
 ## Simulated payments
 Without a Stripe key the app runs on a stand-in (`functions-src/lib/simulated-stripe.ts`): its own books in the database,
 answering through the real `stripe` package, sending signed messages to the real webhook. The checkout page then has a
@@ -39,6 +60,7 @@ still stops a call, the page asks again with the same key, and the held credit i
     npm run walk                        # the whole app in Chrome, 1280 and 390 pixels wide
     npm run protections                 # takes each protection out; its named test must fail
     npm run faults -- 20                # seeded faults against a real Postgres
+    node test/faults/notices.ts 10      # the notices, with timers dying at random points
     node test/live-walk.ts SITE         # the same walk against a deployed site; live-access.ts and live-crowd.ts beside it
     npm run deno-check:simulated        # the generated functions in Deno (DENO = its path), no Stripe key
 

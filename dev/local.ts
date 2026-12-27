@@ -10,6 +10,7 @@ import { handleAi } from "../functions-src/ai.ts";
 import { handleBilling } from "../functions-src/billing.ts";
 import { handleDemo } from "../functions-src/demo.ts";
 import { simulatedStripe } from "../functions-src/lib/simulated-stripe.ts";
+import { mailbox } from "../functions-src/lib/outbox.ts";
 import type { Deps } from "../functions-src/lib/types.ts";
 import { handleSimulated } from "../functions-src/simulated.ts";
 import { handleSweep } from "../functions-src/sweep.ts";
@@ -36,9 +37,9 @@ export async function startLocal(port = 5173) {
   const appUrl = `http://localhost:${port}`;
   const db = createClient(stack.url, stack.serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
   const deps: Deps = {
-    db, stripe: simulatedStripe(db, appUrl), embed: wordVector,
+    db, stripe: simulatedStripe(db, appUrl), embed: wordVector, mail: mailbox(db), now: () => Math.floor(Date.now() / 1000),
     simulated: { deliver: async (body, signature) => (await fetch(`${stack.url}/functions/v1/stripe-webhook`, { method: "POST", headers: { "stripe-signature": signature }, body })).status },
-    env: { webhookSecret: "whsec_local", sweepSecret: "sweep_local", proPrice: "price_simulated_pro", topupPrice: "price_simulated_topup", appUrl },
+    env: { webhookSecret: "whsec_local", sweepSecret: "sweep_local", proPrice: "price_simulated_pro", topupPrice: "price_simulated_topup", appUrl, noticeRulesFrom: "2000-01-01" },
   };
   const handlers: Record<string, (req: Request, d: Deps) => Promise<Response>> = {
     ai: handleAi, billing: handleBilling, account: handleAccount, demo: handleDemo, sweep: handleSweep, "stripe-webhook": handleWebhook, "simulated-stripe": handleSimulated,

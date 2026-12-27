@@ -1,8 +1,17 @@
 import type Stripe from "stripe";
 
 export interface Seen {
-  subs: { id: string; status: string; created: number; period_end: number | null; cancels_at: number | null }[];
-  invoices: { id: string; sub: string | null; created: number; period_end: number; paid: number; refunded: number | null; disputed: boolean }[];
+  subs: {
+    id: string; status: string; created: number; period_end: number | null; cancels_at: number | null;
+    // from here on: what the notices need
+    start: number; period_start: number | null; anchor: number; trial_start: number | null; trial_end: number | null;
+    asked: number | null; ended_at: number | null; why: string | null; // when the person cancelled, when it was over, Stripe's reason
+    price: number; currency: string; unit: "day" | "week" | "month" | "year"; count: number;
+  }[];
+  invoices: {
+    id: string; sub: string | null; created: number; period_end: number; paid: number; refunded: number | null; disputed: boolean;
+    starts: number | null; reason: string | null; intent: string | null;
+  }[];
   topups: { id: string; credits: number; paid: number; refunded: number; disputed: boolean }[];
 }
 
@@ -43,17 +52,33 @@ export async function readStripe(stripe: Stripe, customer: string): Promise<Seen
         created: s.created,
         period_end: Math.max(0, ...s.items.data.map((i) => i.current_period_end)) || null,
         cancels_at: s.cancel_at ?? (s.cancel_at_period_end ? Math.max(...s.items.data.map((i) => i.current_period_end)) : null),
+        start: s.start_date,
+        period_start: Math.max(0, ...s.items.data.map((i) => i.current_period_start)) || null,
+        anchor: s.billing_cycle_anchor,
+        trial_start: s.trial_start,
+        trial_end: s.trial_end,
+        asked: s.canceled_at,
+        ended_at: s.ended_at,
+        why: s.cancellation_details?.reason ?? null,
+        price: s.items.data.reduce((sum, i) => sum + (i.price.unit_amount ?? 0) * (i.quantity ?? 1), 0),
+        currency: s.currency,
+        unit: (s.items.data[0]?.price.recurring?.interval ?? "month") as Seen["subs"][number]["unit"],
+        count: s.items.data[0]?.price.recurring?.interval_count ?? 1,
       })),
       invoices: invoices.data
         .filter((i) => i.amount_paid > 0)
         .map((i) => {
           const intents = (i.payments?.data ?? []).map((p) => idOf(p.payment.payment_intent)).filter((id) => id !== null);
+          const period = i.lines.data.reduce((a, l) => (l.period.end > a.end ? l.period : a), { start: 0, end: 0 });
           const paidWith = intents.map((id) => charges.get(id)).filter((c) => !!c);
           return {
             id: i.id!,
             sub: idOf(i.parent?.subscription_details?.subscription),
             created: i.created,
-            period_end: Math.max(...i.lines.data.map((l) => l.period.end)),
+            period_end: period.end,
+            starts: period.start || null,
+            reason: i.billing_reason,
+            intent: intents[0] ?? null,
             paid: i.amount_paid,
             refunded: intents.every((id) => charges.has(id)) ? paidWith.reduce((sum, c) => sum + c.amount_refunded, 0) : null,
             disputed: paidWith.some((c) => c.disputed),

@@ -1,4 +1,7 @@
+import { finishOpenLeavings } from "./leaving.ts";
+import { sendDue } from "./outbox.ts";
 import { stopAllPayments } from "./stripe.ts";
+import { syncAccount } from "./sync.ts";
 import { type Deps, rpc } from "./types.ts";
 
 interface Deletion {
@@ -16,7 +19,14 @@ export async function continueDeletion(deps: Deps, job: Deletion): Promise<void>
   };
   try {
     if (job.step === "cancel_subscription") {
-      if (job.stripe_customer_id) await stopAllPayments(deps.stripe, job.stripe_customer_id);
+      if (job.stripe_customer_id) {
+        await stopAllPayments(deps.stripe, job.stripe_customer_id);
+        // Money promised by a cooling-off cancellation goes back first: the note about it is deleted with the account.
+        await finishOpenLeavings(deps, job.user_id);
+        // The end-of-contract notice has to leave before the account does: afterwards nobody knows whom to tell.
+        await syncAccount(deps, job.user_id, job.stripe_customer_id, "person");
+        await sendDue(deps, job.user_id);
+      }
       await save({ step: (job.step = "delete_data") });
     }
     if (job.step === "delete_data") {

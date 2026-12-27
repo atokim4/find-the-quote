@@ -3,8 +3,127 @@
 import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 import Stripe2 from "npm:stripe@23.4.0";
 
-// functions-src/lib/simulated-stripe.ts
-import Stripe from "npm:stripe@23.4.0";
+// functions-src/lib/uk-rules.ts
+var LONDON = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" });
+var londonDay = (at) => LONDON.format(at);
+var utc = (d) => Date.parse(`${d}T00:00:00Z`);
+var iso = (ms) => new Date(ms).toISOString().slice(0, 10);
+var addDays = (d, n) => iso(utc(d) + n * 864e5);
+var daysBetween = (a, b) => Math.round((utc(b) - utc(a)) / 864e5);
+function addMonths(d, n) {
+  const [y, m, day2] = d.split("-").map(Number);
+  const last = new Date(Date.UTC(y, m + n, 0)).getUTCDate();
+  return iso(Date.UTC(y, m - 1 + n, Math.min(day2, last)));
+}
+function lastDay(first, months) {
+  const same = addMonths(first, months);
+  return same.slice(8) === first.slice(8) ? addDays(same, -1) : same;
+}
+var RULES_FROM = "2027-01-01";
+function noticesOwed(s) {
+  const renewals = s.payments.map((p, i) => ({ ...p, next: s.payments[i + 1]?.day ?? (s.lastDay ? addDays(s.lastDay, 1) : null) })).filter((p, i) => i > 0 && p.price > 0);
+  const loud = renewals.filter((p) => !p.quiet);
+  const needed = [];
+  for (let since = s.made; ; ) {
+    const later = loud.filter((p) => p.day > since);
+    const end = lastDay(addDays(since, 1), 6);
+    const rise = later.find((p) => p.rises);
+    const usual = later.findLast((p) => p.day <= end) ?? later[0];
+    const next = rise && usual && rise.day < usual.day ? rise : usual;
+    if (!next) break;
+    needed.push(next);
+    since = next.day;
+  }
+  return {
+    // 4.4.2: an additional, earlier one when the contract renews for 12 months or longer.
+    reminders: needed.map((p) => ({ payment: p.day, earlier: !!p.next && p.next >= addMonths(p.day, 12) })),
+    // 6.3: after the introduction, and when the next payment (or the end) lies beyond the 12 months that begin the day before.
+    coolingOff: renewals.filter((p) => p.endsIntro || p.next && p.next > lastDay(addDays(p.day, -1), 12)).map((p) => ({ first: p.day, last: addDays(p.day, 14) }))
+  };
+}
+var sendOn = (from, payment, days, early) => {
+  const gap = daysBetween(from, payment);
+  return addDays(payment, -Math.min(days, early ? gap : Math.floor(gap / 2)));
+};
+
+// functions-src/lib/notices.ts
+var HOUR = 3600;
+var DAY = 86400;
+var day = (s) => londonDay(s * 1e3);
+function fromAnchor(anchor, unit, count, times) {
+  if (unit === "day" || unit === "week") return anchor + count * times * (unit === "week" ? 7 : 1) * DAY;
+  const d = new Date(anchor * 1e3);
+  const months = d.getUTCMonth() + count * times * (unit === "year" ? 12 : 1);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), months + 1, 0)).getUTCDate();
+  return Date.UTC(d.getUTCFullYear(), months, Math.min(d.getUTCDate(), last), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()) / 1e3;
+}
+var stopsAt = (s) => s.ended_at && s.cancels_at ? Math.min(s.ended_at, s.cancels_at) : s.ended_at ?? s.cancels_at;
+var leftByChoice = (s) => s.asked !== null && s.why !== "payment_failed" && s.why !== "payment_disputed";
+var unpaid = (s) => s.status === "past_due" || s.status === "unpaid";
+var runsUntil = (seen) => Object.fromEntries(seen.subs.filter((s) => s.status !== "paused").map((s) => [s.id, stopsAt(s)]));
+function payments(s, invoices, now) {
+  const paid = invoices.filter((i) => i.sub === s.id && i.starts !== null).sort((a, b) => a.starts - b.starts);
+  const first = paid.find((i) => i.reason === "subscription_create");
+  const list2 = [{ at: s.start, day: day(s.start), price: first?.paid ?? 0 }];
+  const add = (at, price) => {
+    const last = list2.at(-1);
+    if (at - last.at < 12 * HOUR || day(at) === last.day) return;
+    const afterTrial = s.trial_end !== null && Math.abs(at - s.trial_end) < HOUR;
+    list2.push({ at, day: day(at), price, rises: afterTrial, endsIntro: afterTrial });
+  };
+  const known = paid.find((i) => i.reason === "subscription_cycle")?.starts ?? s.period_start;
+  if (known !== null && s.price > 0) for (let n = 0, at = s.anchor; at < known - 12 * HOUR; at = fromAnchor(s.anchor, s.unit, s.count, ++n)) add(at, s.price);
+  for (const i of paid) if (i.reason === "subscription_cycle") add(i.starts, i.paid);
+  if (s.period_start !== null && s.status !== "trialing" && s.period_start >= (s.trial_end ?? s.start) - HOUR) add(s.period_start, s.price);
+  for (let n = 0, beyond = 0; beyond < 2; n++) {
+    const at = fromAnchor(s.anchor, s.unit, s.count, n);
+    if (at < (s.period_end ?? now) - HOUR) continue;
+    add(at, s.price);
+    if (at > now + 425 * DAY) beyond++;
+  }
+  return list2;
+}
+function wantedNotices(seen, now, rulesFrom, set) {
+  const out = [];
+  for (const s of seen.subs) {
+    if (s.status.startsWith("incomplete") || day(s.start) < rulesFrom) continue;
+    const list2 = payments(s, seen.invoices, now);
+    const owed = noticesOwed({ made: list2[0].day, payments: list2 });
+    const stop = stopsAt(s);
+    const base = { currency: s.currency, every: s.count === 1 ? `every ${s.unit}` : `every ${s.count} ${s.unit}s` };
+    const facts = (i) => {
+      const p = list2[i], earlier = list2.slice(1, i).findLast((x) => x.price > 0);
+      return { ...base, when: { at: p.at, next: list2[i + 1].at }, price: p.price, before: earlier?.price ?? (list2[0].price > 0 ? list2[0].price : null), trial: p.endsIntro };
+    };
+    const isPaid = (at) => seen.invoices.some((x) => x.sub === s.id && x.starts !== null && Math.abs(x.starts - at) < 12 * HOUR);
+    const forAYear = s.unit === "year" || s.unit === "month" && s.count >= 12;
+    const happens = (at) => stop === null || at < stop - 60;
+    for (const r of s.status === "paused" ? [] : owed.reminders) {
+      const i = list2.findIndex((p2) => p2.day === r.payment);
+      const p = list2[i];
+      if (p.at <= now || !happens(p.at) || i === list2.length - 1) continue;
+      const send = (days, early) => {
+        const ahead = daysBetween(sendOn(list2[i - 1].day, p.day, days, early), p.day) * DAY;
+        return p.at - (ahead || Math.floor((p.at - list2[i - 1].at) / 2));
+      };
+      out.push({ kind: "reminder", sub: s.id, send_at: send(set.reminder_days, false), section: "4.4", facts: facts(i) });
+      if (r.earlier || forAYear) out.push({ kind: "early_reminder", sub: s.id, send_at: send(set.early_reminder_days, true), section: "4.4.2", facts: facts(i) });
+    }
+    for (const c of s.status === "paused" ? [] : owed.coolingOff) {
+      const i = list2.findIndex((p2) => p2.day === c.first);
+      const p = list2[i];
+      if (p.at > now || (s.period_start ?? 0) < p.at - HOUR || !happens(p.at) || s.ended_at !== null || now > p.at + 379 * DAY) continue;
+      out.push({ kind: "cooling_off", sub: s.id, send_at: p.at, section: "6.4", facts: { ...facts(i), kept: set.cooling_off_refund, unpaid: !isPaid(p.at) } });
+    }
+    if (leftByChoice(s) && stop !== null) {
+      const atOnce = s.ended_at !== null && s.cancels_at === null;
+      out.push({ kind: "end", sub: s.id, send_at: s.asked, section: "4.6", facts: { ...base, when: { at: stop, asked: atOnce ? stop : s.asked }, price: s.price, before: null, unpaid: unpaid(s) } });
+    }
+  }
+  return out;
+}
+var LONG = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", day: "numeric", month: "long", year: "numeric" });
+var TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
 
 // functions-src/lib/types.ts
 async function rpc(db, name, args = {}) {
@@ -13,7 +132,20 @@ async function rpc(db, name, args = {}) {
   return data;
 }
 
+// functions-src/lib/outbox.ts
+var mailbox = (db) => ({
+  async send(m) {
+    const { error } = await db.from("mailbox").upsert({ id: m.id, user_id: m.userId, subject: m.subject, body: m.text, sent_at: new Date(m.at * 1e3).toISOString() }, { onConflict: "id", ignoreDuplicates: true });
+    if (error) throw new Error(error.message);
+    const kept = await db.from("mailbox").select("sent_at").eq("id", m.id).single();
+    if (kept.error) throw new Error(kept.error.message);
+    return Date.parse(kept.data.sent_at) / 1e3;
+  }
+});
+
 // functions-src/lib/simulated-stripe.ts
+import Stripe from "npm:stripe@23.4.0";
+var PRICE = { subscription: 900, payment: 500 };
 var MONTH = 30 * 86400;
 var LISTED = { subscriptions: "subscription", invoices: "invoice", payment_intents: "payment_intent", "checkout/sessions": "session" };
 var PREFIX = { customer: "cus", subscription: "sub", invoice: "in", payment_intent: "pi", session: "cs" };
@@ -26,6 +158,23 @@ async function readBooks(db, customer) {
   return data;
 }
 var commit = (db, rows) => rpc(db, "simulated_commit", { p_rows: rows });
+var asStripe = ({ kind, data }) => kind !== "subscription" ? data : {
+  canceled_at: null,
+  ended_at: null,
+  ...data,
+  currency: "usd",
+  start_date: data.created,
+  billing_cycle_anchor: data.items.data[0].current_period_end,
+  trial_start: null,
+  trial_end: null,
+  cancellation_details: { reason: data.canceled_at ? "cancellation_requested" : null },
+  items: list(data.items.data.map((i) => ({
+    ...i,
+    quantity: 1,
+    current_period_start: i.current_period_end - MONTH,
+    price: { unit_amount: PRICE.subscription, recurring: { interval: "month", interval_count: 1 } }
+  })))
+};
 function simulatedStripe(db, appUrl) {
   const answer = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "request-id": "req_simulated" } });
   const no = (status, code, message) => answer(status, { error: { type: "invalid_request_error", code, message } });
@@ -51,7 +200,7 @@ function simulatedStripe(db, appUrl) {
       const customer = u.searchParams.get("customer") ?? "";
       if (!await get(customer, "customer")) return no(404, "resource_missing", "No such customer");
       const status = u.searchParams.get("status");
-      return answer(200, list((await readBooks(db, customer)).filter((r) => r.kind === kind && (!status || status === "all" || r.data.status === status)).slice(0, 100).map((r) => r.data)));
+      return answer(200, list((await readBooks(db, customer)).filter((r) => r.kind === kind && (!status || status === "all" || r.data.status === status)).slice(0, 100).map(asStripe)));
     }
     if (method === "POST" && path === "customers")
       return create("customer", key, (id) => ({ customer: id, data: { id, object: "customer", metadata: { user_id: form.get("metadata[user_id]") } } }));
@@ -70,18 +219,30 @@ function simulatedStripe(db, appUrl) {
         }
       }));
     if (method === "POST" && path === "billing_portal/sessions") return answer(200, { id: `bps_sim_${random()}`, object: "billing_portal.session", url: `${appUrl}/#/simulated/stripe` });
-    const one = /^(customers|subscriptions|checkout\/sessions)\/([^/]+)(\/expire)?$/.exec(path);
-    const row = one && await get(one[2], one[1] === "customers" ? "customer" : one[1] === "subscriptions" ? "subscription" : "session");
+    if (method === "POST" && path === "refunds") {
+      const paid = await get(form.get("payment_intent") ?? "", "payment_intent");
+      const charge = paid?.data.latest_charge, amount = Number(form.get("amount"));
+      if (!paid || !(amount > 0) || charge.amount_refunded + amount > charge.amount) return no(400, "charge_already_refunded", "Refund is larger than what is left");
+      charge.amount_refunded += amount;
+      return await commit(db, [paid]) ? answer(200, { id: `re_sim_${random()}`, object: "refund", amount, status: "succeeded" }) : no(409, "lock_timeout", "The object changed at the same moment");
+    }
+    const one = /^(customers|subscriptions|payment_intents|checkout\/sessions)\/([^/]+)(\/expire)?$/.exec(path);
+    const row = one && await get(one[2], one[1] === "customers" ? "customer" : one[1] === "subscriptions" ? "subscription" : one[1] === "payment_intents" ? "payment_intent" : "session");
     if (!row) return no(404, "resource_missing", `No such object: ${method} ${path}`);
-    if (method === "GET") return answer(200, row.data);
+    if (method === "GET") return answer(200, asStripe(row));
+    const now = Math.floor(Date.now() / 1e3);
     if (method === "DELETE" && row.kind === "subscription") {
       if (row.data.status === "canceled") return no(404, "resource_missing", "No such subscription");
-      row.data.status = "canceled";
+      Object.assign(row.data, { status: "canceled", ended_at: now, canceled_at: row.data.canceled_at ?? now, cancel_at: null });
+    } else if (method === "POST" && row.kind === "subscription" && form.has("cancel_at_period_end")) {
+      if (row.data.status === "canceled") return no(400, "subscription_canceled", "A canceled subscription can't be changed");
+      const on = form.get("cancel_at_period_end") === "true";
+      Object.assign(row.data, { cancel_at_period_end: on, cancel_at: on ? row.data.items.data[0].current_period_end : null, canceled_at: on ? now : null });
     } else if (method === "POST" && one[3] && row.kind === "session") {
       if (row.data.status !== "open") return no(400, "session_not_open", "Only open sessions can be expired");
       row.data.status = "expired";
     } else return no(404, "resource_missing", `Not simulated: ${method} ${path}`);
-    return await commit(db, [row]) ? answer(200, row.data) : no(409, "lock_timeout", "The object changed at the same moment");
+    return await commit(db, [row]) ? answer(200, asStripe(row)) : no(409, "lock_timeout", "The object changed at the same moment");
   };
   return new Stripe("sk_test_simulated", { maxNetworkRetries: 1, httpClient: Stripe.createFetchHttpClient(serve2) });
 }
@@ -98,12 +259,12 @@ async function onlyIfDeleted(stripe, customer, error) {
 }
 async function readStripe(stripe, customer) {
   try {
-    const [subs, invoices, payments] = await Promise.all([
+    const [subs, invoices, payments2] = await Promise.all([
       stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
       stripe.invoices.list({ customer, status: "paid", limit: 100, expand: ["data.payments"] }),
       stripe.paymentIntents.list({ customer, limit: 100, expand: ["data.latest_charge"] })
     ]);
-    const charges = new Map(payments.data.map((p) => [p.id, p.latest_charge]));
+    const charges = new Map(payments2.data.map((p) => [p.id, p.latest_charge]));
     for (const p of invoices.data[0]?.payments?.data ?? []) {
       const id = idOf(p.payment.payment_intent);
       if (id && !charges.has(id)) charges.set(id, (await stripe.paymentIntents.retrieve(id, { expand: ["latest_charge"] })).latest_charge);
@@ -114,22 +275,38 @@ async function readStripe(stripe, customer) {
         status: s.status,
         created: s.created,
         period_end: Math.max(0, ...s.items.data.map((i) => i.current_period_end)) || null,
-        cancels_at: s.cancel_at ?? (s.cancel_at_period_end ? Math.max(...s.items.data.map((i) => i.current_period_end)) : null)
+        cancels_at: s.cancel_at ?? (s.cancel_at_period_end ? Math.max(...s.items.data.map((i) => i.current_period_end)) : null),
+        start: s.start_date,
+        period_start: Math.max(0, ...s.items.data.map((i) => i.current_period_start)) || null,
+        anchor: s.billing_cycle_anchor,
+        trial_start: s.trial_start,
+        trial_end: s.trial_end,
+        asked: s.canceled_at,
+        ended_at: s.ended_at,
+        why: s.cancellation_details?.reason ?? null,
+        price: s.items.data.reduce((sum, i) => sum + (i.price.unit_amount ?? 0) * (i.quantity ?? 1), 0),
+        currency: s.currency,
+        unit: s.items.data[0]?.price.recurring?.interval ?? "month",
+        count: s.items.data[0]?.price.recurring?.interval_count ?? 1
       })),
       invoices: invoices.data.filter((i) => i.amount_paid > 0).map((i) => {
         const intents = (i.payments?.data ?? []).map((p) => idOf(p.payment.payment_intent)).filter((id) => id !== null);
+        const period = i.lines.data.reduce((a, l) => l.period.end > a.end ? l.period : a, { start: 0, end: 0 });
         const paidWith = intents.map((id) => charges.get(id)).filter((c) => !!c);
         return {
           id: i.id,
           sub: idOf(i.parent?.subscription_details?.subscription),
           created: i.created,
-          period_end: Math.max(...i.lines.data.map((l) => l.period.end)),
+          period_end: period.end,
+          starts: period.start || null,
+          reason: i.billing_reason,
+          intent: intents[0] ?? null,
           paid: i.amount_paid,
           refunded: intents.every((id) => charges.has(id)) ? paidWith.reduce((sum, c) => sum + c.amount_refunded, 0) : null,
           disputed: paidWith.some((c) => c.disputed)
         };
       }),
-      topups: payments.data.filter((p) => p.status === "succeeded" && p.metadata.kind === "topup").map((p) => {
+      topups: payments2.data.filter((p) => p.status === "succeeded" && p.metadata.kind === "topup").map((p) => {
         const charge = p.latest_charge;
         return { id: p.id, credits: Number(p.metadata.credits), paid: p.amount_received, refunded: charge?.amount_refunded ?? 0, disputed: charge?.disputed ?? false };
       })
@@ -183,13 +360,17 @@ function build() {
     simulated: key ? null : {
       deliver: async (payload, signature) => (await fetch(`${need("SUPABASE_URL")}/functions/v1/stripe-webhook`, { method: "POST", headers: { "stripe-signature": signature }, body: payload })).status
     },
+    mail: mailbox(db),
+    now: () => Math.floor(Date.now() / 1e3),
     embed: async (text) => (model ??= new Supabase.ai.Session("gte-small")).run(text, { mean_pool: true, normalize: true }),
     env: {
       webhookSecret: need("STRIPE_WEBHOOK_SECRET"),
       sweepSecret: need("SWEEP_SECRET"),
       proPrice: key ? need("STRIPE_PRICE_PRO") : "price_simulated_pro",
       topupPrice: key ? need("STRIPE_PRICE_TOPUP") : "price_simulated_topup",
-      appUrl
+      appUrl,
+      // The simulation lets months pass by moving the past back, so its contracts would soon look older than the rules.
+      noticeRulesFrom: key ? RULES_FROM : "2000-01-01"
     }
   };
 }
@@ -207,6 +388,7 @@ var json = (body, status = 200, headers = {}) => new Response(JSON.stringify(bod
 
 // functions-src/lib/sync.ts
 async function syncAccount(deps2, userId, customer, cause, eventType) {
+  let changed = false;
   for (let attempt = 0; attempt < 6; attempt++) {
     const ticket = await rpc(deps2.db, "take_ticket");
     const seen = await readStripe(deps2.stripe, customer);
@@ -218,8 +400,18 @@ async function syncAccount(deps2, userId, customer, cause, eventType) {
       p_event: eventType ?? null
     });
     if (result.state === "stale") continue;
-    if (result.state === "gone" || result.closing) await stopAllPayments(deps2.stripe, customer);
-    return result;
+    changed ||= !!result.changed;
+    if (result.state === "gone") {
+      await stopAllPayments(deps2.stripe, customer);
+      return result;
+    }
+    const settings = await deps2.db.from("settings").select("reminder_days, early_reminder_days, cooling_off_refund").single();
+    if (settings.error) throw new Error(settings.error.message);
+    const now = deps2.now();
+    const planned = await rpc(deps2.db, "plan_notices", { p_user: userId, p_ticket: ticket, p_wanted: wantedNotices(seen, now, deps2.env.noticeRulesFrom, settings.data), p_until: runsUntil(seen), p_now: now });
+    if (planned === "stale") continue;
+    if (result.closing) await stopAllPayments(deps2.stripe, customer);
+    return { ...result, changed, seen };
   }
   throw new Error("the account kept changing while we read Stripe");
 }

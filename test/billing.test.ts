@@ -204,6 +204,7 @@ test("accounts that fail every check don't hold up the others", async () => {
   await w.pay("subscribe");
   w.loseMessages();
   await stack.sql.query("update public.accounts set checked_at = now() where user_id <> $1", [w.user]);
+  await stack.sql.query("delete from public.notices"); // those of earlier tests' people, whom this simulated Stripe doesn't know
   await stack.sql.query(`with u as (insert into auth.users (id, email, aud, role) select gen_random_uuid(), 'broken' || i || '@example.com', 'authenticated', 'authenticated' from generate_series(1, 25) i returning id)
     select count(*) from u`);
   await stack.sql.query("update public.accounts a set stripe_customer_id = 'cus_unknown_' || a.user_id, checked_at = null from auth.users u where u.id = a.user_id and u.email like 'broken%'");

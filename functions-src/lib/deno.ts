@@ -1,9 +1,11 @@
 // The only file that knows it runs on Supabase. Everything else gets what it needs passed in.
 import { createClient } from "@supabase/supabase-js";
 import Stripe from "stripe";
+import { mailbox } from "./outbox.ts";
 import { simulatedStripe } from "./simulated-stripe.ts";
 import { isTestKey } from "./stripe.ts";
 import type { Deps } from "./types.ts";
+import { RULES_FROM } from "./uk-rules.ts";
 
 declare const Deno: { env: { get(name: string): string | undefined }; serve(handler: (req: Request) => Promise<Response>): void };
 declare const Supabase: { ai: { Session: new (model: string) => { run(text: string, options: object): Promise<number[]> } } };
@@ -37,6 +39,8 @@ function build(): Deps {
           deliver: async (payload, signature) =>
             (await fetch(`${need("SUPABASE_URL")}/functions/v1/stripe-webhook`, { method: "POST", headers: { "stripe-signature": signature }, body: payload })).status,
         },
+    mail: mailbox(db),
+    now: () => Math.floor(Date.now() / 1000),
     embed: async (text) => (model ??= new Supabase.ai.Session("gte-small")).run(text, { mean_pool: true, normalize: true }),
     env: {
       webhookSecret: need("STRIPE_WEBHOOK_SECRET"),
@@ -44,6 +48,8 @@ function build(): Deps {
       proPrice: key ? need("STRIPE_PRICE_PRO") : "price_simulated_pro",
       topupPrice: key ? need("STRIPE_PRICE_TOPUP") : "price_simulated_topup",
       appUrl,
+      // The simulation lets months pass by moving the past back, so its contracts would soon look older than the rules.
+      noticeRulesFrom: key ? RULES_FROM : "2000-01-01",
     },
   };
 }

@@ -68,7 +68,7 @@ async function walk(name: string, width: number, height: number) {
   // Paid but locked: the message is lost, the person checks and gets the plan.
   await to("billing");
   await look("billing-free");
-  await press("Move to Pro");
+  await press("Subscribe and pay $9 a month");
   await page.getByLabel(/Lose the message/).check();
   await look("checkout");
   await press("Pay with a pretend card");

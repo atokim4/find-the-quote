@@ -83,6 +83,7 @@ export function SimulatedStripe() {
                 {sub.status === "past_due" ? <Do what="card_replaced">Use a new card</Do> : (
                   <>
                     <Do what="month_paid">{sub.cancels ? "Let the month end" : "Let a month pass, card works"}</Do>
+                    {!sub.cancels && <Do what="half_year">Let six months pass, card works</Do>}
                     {!sub.cancels && <Do what="month_declined">Let a month pass, card declined</Do>}
                     {sub.cancels ? <Do what="cancel_undo">Keep the subscription</Do> : <Do what="cancel_later">Cancel at the end of the month</Do>}
                   </>

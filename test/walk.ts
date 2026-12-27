@@ -72,7 +72,8 @@ async function walk(name: string, width: number, height: number) {
   // Paid but locked: the message is lost, the person checks and gets the plan.
   await to("billing");
   await look("billing-free");
-  await press("Move to Pro");
+  await see("What you agree to");
+  await press("Subscribe and pay $9 a month");
   await page.getByLabel(/Lose the message/).check();
   await look("checkout");
   await press("Pay with a pretend card");
@@ -98,6 +99,40 @@ async function walk(name: string, width: number, height: number) {
   await press("Refund half");
   await see(/\$4\.50 refunded/);
   await look("stand-in");
+
+  // Half a year goes by: one reminder. Then the way out, taken back, and the cooling-off refund of a new subscription.
+  await press("Keep the subscription");
+  await see(/Active, next payment/);
+  await press("Let six months pass, card works");
+  await page.getByText("Messages sent to the app:").waitFor({ timeout: 20_000 });
+  await to("billing");
+  await page.locator(".letters summary", { hasText: "Reminder: $9 will be taken" }).first().click();
+  await see(/renews automatically/);
+  await look("notices");
+  await page.getByRole("link", { name: "Cancel subscription" }).click();
+  await see("Stop the next payment");
+  await look("cancel");
+  await press("Cancel subscription");
+  await see(/Cancelled\. Your subscription ends on/);
+  await look("cancelled");
+  await press("Keep my subscription after all");
+  await see("Stop the next payment");
+  await to("billing");
+  await page.locator(".letters summary", { hasText: "subscription ends on" }).first().waitFor();
+  await press("Manage billing");
+  await press("Cancel right now");
+  await see("Cancelled.");
+  await to("billing");
+  await press("Subscribe and pay $9 a month");
+  await press("Pay with a pretend card");
+  await see("The payment has arrived.");
+  await to("billing/cancel");
+  await see(/get \$9 back/);
+  await look("cooling-off");
+  await press("Cancel and get a refund");
+  await see("Your subscription has ended. Nothing more will be taken.");
+  await to("billing");
+  await page.locator(".letters summary", { hasText: "subscription ended on" }).first().waitFor();
 
   // A second purchase whose message is lost: the older lines in the history must not pass for this payment.
   await to("billing");

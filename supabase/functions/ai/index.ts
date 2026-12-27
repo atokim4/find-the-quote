@@ -3,8 +3,13 @@
 import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 import Stripe2 from "npm:stripe@23.4.0";
 
-// functions-src/lib/simulated-stripe.ts
-import Stripe from "npm:stripe@23.4.0";
+// functions-src/lib/uk-rules.ts
+var LONDON = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" });
+var RULES_FROM = "2027-01-01";
+
+// functions-src/lib/notices.ts
+var LONG = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", day: "numeric", month: "long", year: "numeric" });
+var TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
 
 // functions-src/lib/types.ts
 async function rpc(db, name, args = {}) {
@@ -13,7 +18,20 @@ async function rpc(db, name, args = {}) {
   return data;
 }
 
+// functions-src/lib/outbox.ts
+var mailbox = (db) => ({
+  async send(m) {
+    const { error } = await db.from("mailbox").upsert({ id: m.id, user_id: m.userId, subject: m.subject, body: m.text, sent_at: new Date(m.at * 1e3).toISOString() }, { onConflict: "id", ignoreDuplicates: true });
+    if (error) throw new Error(error.message);
+    const kept = await db.from("mailbox").select("sent_at").eq("id", m.id).single();
+    if (kept.error) throw new Error(kept.error.message);
+    return Date.parse(kept.data.sent_at) / 1e3;
+  }
+});
+
 // functions-src/lib/simulated-stripe.ts
+import Stripe from "npm:stripe@23.4.0";
+var PRICE = { subscription: 900, payment: 500 };
 var MONTH = 30 * 86400;
 var LISTED = { subscriptions: "subscription", invoices: "invoice", payment_intents: "payment_intent", "checkout/sessions": "session" };
 var PREFIX = { customer: "cus", subscription: "sub", invoice: "in", payment_intent: "pi", session: "cs" };
@@ -26,6 +44,23 @@ async function readBooks(db, customer) {
   return data;
 }
 var commit = (db, rows) => rpc(db, "simulated_commit", { p_rows: rows });
+var asStripe = ({ kind, data }) => kind !== "subscription" ? data : {
+  canceled_at: null,
+  ended_at: null,
+  ...data,
+  currency: "usd",
+  start_date: data.created,
+  billing_cycle_anchor: data.items.data[0].current_period_end,
+  trial_start: null,
+  trial_end: null,
+  cancellation_details: { reason: data.canceled_at ? "cancellation_requested" : null },
+  items: list(data.items.data.map((i) => ({
+    ...i,
+    quantity: 1,
+    current_period_start: i.current_period_end - MONTH,
+    price: { unit_amount: PRICE.subscription, recurring: { interval: "month", interval_count: 1 } }
+  })))
+};
 function simulatedStripe(db, appUrl) {
   const answer = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "request-id": "req_simulated" } });
   const no = (status, code, message) => answer(status, { error: { type: "invalid_request_error", code, message } });
@@ -51,7 +86,7 @@ function simulatedStripe(db, appUrl) {
       const customer = u.searchParams.get("customer") ?? "";
       if (!await get(customer, "customer")) return no(404, "resource_missing", "No such customer");
       const status = u.searchParams.get("status");
-      return answer(200, list((await readBooks(db, customer)).filter((r) => r.kind === kind && (!status || status === "all" || r.data.status === status)).slice(0, 100).map((r) => r.data)));
+      return answer(200, list((await readBooks(db, customer)).filter((r) => r.kind === kind && (!status || status === "all" || r.data.status === status)).slice(0, 100).map(asStripe)));
     }
     if (method === "POST" && path === "customers")
       return create("customer", key, (id) => ({ customer: id, data: { id, object: "customer", metadata: { user_id: form.get("metadata[user_id]") } } }));
@@ -70,18 +105,30 @@ function simulatedStripe(db, appUrl) {
         }
       }));
     if (method === "POST" && path === "billing_portal/sessions") return answer(200, { id: `bps_sim_${random()}`, object: "billing_portal.session", url: `${appUrl}/#/simulated/stripe` });
-    const one = /^(customers|subscriptions|checkout\/sessions)\/([^/]+)(\/expire)?$/.exec(path);
-    const row = one && await get(one[2], one[1] === "customers" ? "customer" : one[1] === "subscriptions" ? "subscription" : "session");
+    if (method === "POST" && path === "refunds") {
+      const paid = await get(form.get("payment_intent") ?? "", "payment_intent");
+      const charge = paid?.data.latest_charge, amount = Number(form.get("amount"));
+      if (!paid || !(amount > 0) || charge.amount_refunded + amount > charge.amount) return no(400, "charge_already_refunded", "Refund is larger than what is left");
+      charge.amount_refunded += amount;
+      return await commit(db, [paid]) ? answer(200, { id: `re_sim_${random()}`, object: "refund", amount, status: "succeeded" }) : no(409, "lock_timeout", "The object changed at the same moment");
+    }
+    const one = /^(customers|subscriptions|payment_intents|checkout\/sessions)\/([^/]+)(\/expire)?$/.exec(path);
+    const row = one && await get(one[2], one[1] === "customers" ? "customer" : one[1] === "subscriptions" ? "subscription" : one[1] === "payment_intents" ? "payment_intent" : "session");
     if (!row) return no(404, "resource_missing", `No such object: ${method} ${path}`);
-    if (method === "GET") return answer(200, row.data);
+    if (method === "GET") return answer(200, asStripe(row));
+    const now = Math.floor(Date.now() / 1e3);
     if (method === "DELETE" && row.kind === "subscription") {
       if (row.data.status === "canceled") return no(404, "resource_missing", "No such subscription");
-      row.data.status = "canceled";
+      Object.assign(row.data, { status: "canceled", ended_at: now, canceled_at: row.data.canceled_at ?? now, cancel_at: null });
+    } else if (method === "POST" && row.kind === "subscription" && form.has("cancel_at_period_end")) {
+      if (row.data.status === "canceled") return no(400, "subscription_canceled", "A canceled subscription can't be changed");
+      const on = form.get("cancel_at_period_end") === "true";
+      Object.assign(row.data, { cancel_at_period_end: on, cancel_at: on ? row.data.items.data[0].current_period_end : null, canceled_at: on ? now : null });
     } else if (method === "POST" && one[3] && row.kind === "session") {
       if (row.data.status !== "open") return no(400, "session_not_open", "Only open sessions can be expired");
       row.data.status = "expired";
     } else return no(404, "resource_missing", `Not simulated: ${method} ${path}`);
-    return await commit(db, [row]) ? answer(200, row.data) : no(409, "lock_timeout", "The object changed at the same moment");
+    return await commit(db, [row]) ? answer(200, asStripe(row)) : no(409, "lock_timeout", "The object changed at the same moment");
   };
   return new Stripe("sk_test_simulated", { maxNetworkRetries: 1, httpClient: Stripe.createFetchHttpClient(serve2) });
 }
@@ -112,13 +159,17 @@ function build() {
     simulated: key ? null : {
       deliver: async (payload, signature) => (await fetch(`${need("SUPABASE_URL")}/functions/v1/stripe-webhook`, { method: "POST", headers: { "stripe-signature": signature }, body: payload })).status
     },
+    mail: mailbox(db),
+    now: () => Math.floor(Date.now() / 1e3),
     embed: async (text) => (model ??= new Supabase.ai.Session("gte-small")).run(text, { mean_pool: true, normalize: true }),
     env: {
       webhookSecret: need("STRIPE_WEBHOOK_SECRET"),
       sweepSecret: need("SWEEP_SECRET"),
       proPrice: key ? need("STRIPE_PRICE_PRO") : "price_simulated_pro",
       topupPrice: key ? need("STRIPE_PRICE_TOPUP") : "price_simulated_topup",
-      appUrl
+      appUrl,
+      // The simulation lets months pass by moving the past back, so its contracts would soon look older than the rules.
+      noticeRulesFrom: key ? RULES_FROM : "2000-01-01"
     }
   };
 }

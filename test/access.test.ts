@@ -26,11 +26,12 @@ before(async () => {
   assert.equal((await as(annToken, "POST", "saved_passages?select=passage_id", { passage_id: passage, note: "mine" })).status, 201);
   await ann.pay("subscribe");
   await ann.deliver();
+  await ann.billing("cancel");
   await stack.sql.query("insert into public.deletions (user_id, step) values (gen_random_uuid(), 'done')");
 });
 after(() => stack.stop());
 
-const TABLES = ["accounts", "credit_grants", "credit_uses", "account_log", "transcripts", "passages?select=id,body", "saved_passages"];
+const TABLES = ["accounts", "credit_grants", "credit_uses", "account_log", "transcripts", "passages?select=id,body", "saved_passages", "notices", "mailbox"];
 
 test("Ann sees her own rows in every table a person may read", async () => {
   for (const t of TABLES) assert.ok((await as(annToken, "GET", t)).body.length > 0, t);
@@ -38,7 +39,7 @@ test("Ann sees her own rows in every table a person may read", async () => {
 
 test("Bob sees none of Ann's rows in any table", async () => {
   const { rows } = await stack.sql.query("select tablename t from pg_tables where schemaname = 'public'");
-  assert.equal(rows.length, 17, "a new table needs a line here");
+  assert.equal(rows.length, 20, "a new table needs a line here");
   for (const { t } of rows) {
     const r = await as(bobToken, "GET", t === "passages" ? "passages?select=id,user_id,body,asked" : t);
     if (r.status === 200 && t !== "settings") assert.deepEqual(r.body.filter((x: { user_id: string }) => x.user_id !== bob.user), [], t);

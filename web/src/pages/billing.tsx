@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ask, call, type Credit, db, type Story } from "../api.ts";
 import { go, useMe } from "../app.tsx";
+import { KeyTerms, Letters } from "./leaving.tsx";
 import { Button, count, day, Loading, moment, Notice, Page, Trouble, useAction, useLoad } from "../ui.tsx";
 
 const LOCKED = {
@@ -42,7 +43,8 @@ export function BillingPage({ paid }: { paid: boolean }) {
           <p className="price">$9 <span>a month</span></p>
           <p>{settings.pro_credits} credits for each paid month and up to 100 transcripts.</p>
           {pro && account.cancels_at ? <p><strong>Ends on {day(account.cancels_at)}.</strong> Credits you paid for stay until they run out.</p> : pro && account.period_end ? <p><strong>Your plan.</strong> Next payment on {day(account.period_end)}.</p> : null}
-          {hasSubscription ? <Button tone="plain" busy={open.busy} onClick={() => open.start("portal")}>Manage billing</Button> : <Button busy={open.busy} onClick={() => open.start("subscribe")}>Move to Pro</Button>}
+          {hasSubscription ? <div className="row"><Button tone="plain" busy={open.busy} onClick={() => open.start("portal")}>Manage billing</Button><a className="button quiet" href="#/billing/cancel">{account.cancels_at ? "Cancellation" : "Cancel subscription"}</a></div>
+            : <><KeyTerms settings={settings} /><Button busy={open.busy} onClick={() => open.start("subscribe")}>Subscribe and pay $9 a month</Button></>}
         </section>
         <section className="plan">
           <h2>{settings.topup_credits} extra credits</h2>
@@ -61,6 +63,8 @@ export function BillingPage({ paid }: { paid: boolean }) {
         <tbody>{credits.map((c, i) => <tr key={i}><td>{KIND[c.kind]}</td><td>{c.left_over} of {c.total}</td><td>{c.expires_at ? day(c.expires_at) : "no end"}</td></tr>)}</tbody>
       </table>
       <p className="small">A credit is held when a search starts and only spent when you get the answer. {count(settings.daily_calls_per_person, "AI call")} a day at most.</p>
+
+      {account.stripe_customer_id && <Letters user={account.user_id} state={`${account.period_end} ${account.cancels_at} ${account.subscription_status}`} />}
 
       <h2>Why your account is the way it is</h2>
       {story.error ? <Notice tone="problem">{story.error}</Notice> : !story.data ? <Loading text="Loading the history…" /> : <StoryView story={story.data} />}

@@ -69,6 +69,23 @@ export interface Settings {
   pro_credits: number;
   topup_credits: number;
   daily_calls_per_person: number;
+  reminder_days: number;
+  cooling_off_refund: "used_days" | "nothing";
+}
+/** A letter the app sent. In this demo it lands here and nowhere else. */
+export interface Letter {
+  id: string;
+  subject: string;
+  body: string;
+  sent_at: string;
+}
+export interface Planned {
+  kind: "early_reminder" | "reminder" | "cooling_off" | "end";
+  about: string;
+  send_at: string;
+}
+export interface Offer {
+  cooling_off: { which: "initial" | "renewal"; last: string; refund: number; currency: string } | null;
 }
 export interface Credit {
   kind: "free" | "pro" | "topup";
@@ -107,7 +124,7 @@ export interface Me {
 export async function loadMe(): Promise<Me | null> {
   const [account, settings, credits, admin] = await Promise.all([
     ask<Account | null>(db.from("accounts").select("user_id, plan, lock_reason, stripe_customer_id, subscription_status, period_end, cancels_at, demo_until").maybeSingle()),
-    ask<Settings>(db.from("settings").select("free_credits, pro_credits, topup_credits, daily_calls_per_person").single()),
+    ask<Settings>(db.from("settings").select("free_credits, pro_credits, topup_credits, daily_calls_per_person, reminder_days, cooling_off_refund").single()),
     ask<Credit[]>(db.rpc("my_credits")),
     ask<boolean>(db.rpc("is_admin")),
   ]);

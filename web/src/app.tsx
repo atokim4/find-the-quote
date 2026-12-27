@@ -4,6 +4,7 @@ import { ask, call, db, loadMe, makeSearchable, type Me } from "./api.ts";
 import { AccountPage } from "./pages/account.tsx";
 import { AdminPage } from "./pages/admin.tsx";
 import { BillingPage } from "./pages/billing.tsx";
+import { CancelPage } from "./pages/leaving.tsx";
 import { SavedPage } from "./pages/saved.tsx";
 import { forgetSearch, SearchPage } from "./pages/search.tsx";
 import { SimulatedPay, SimulatedStripe } from "./pages/simulated.tsx";
@@ -131,7 +132,7 @@ export function App() {
     : first === "transcripts" && second ? <ReadPage key={second} id={second} at={Number(query.get("at")) || null} />
     : first === "transcripts" ? <TranscriptsPage />
     : first === "saved" ? <SavedPage />
-    : first === "billing" ? <BillingPage paid={query.has("paid")} />
+    : first === "billing" ? (second === "cancel" ? <CancelPage /> : <BillingPage paid={query.has("paid")} />)
     : first === "simulated" && second === "pay" && third ? <SimulatedPay key={third} id={third} />
     : first === "simulated" ? <SimulatedStripe />
     : first === "account" ? <AccountPage />

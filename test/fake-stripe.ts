@@ -21,11 +21,15 @@ export class FakeStripe {
   sessions = new Map<string, Row>();
   outbox: Sent[] = [];
   requests = 0;
+  refundRequests = 0;
   /** Called before every request; throw or wait here to imitate outages and slow answers. */
   before: (path: string, method: string) => Promise<void> = async () => {};
   /** Called after the answer was computed and before it is delivered. */
   after: (path: string, method: string) => Promise<void> = async () => {};
   clock = 1_800_000_000;
+  /** What the calendar says at Stripe, in seconds. Tests may set it; `advance` then lets renewals and endings happen. */
+  time = () => Math.floor(Date.now() / 1000);
+  plan: { unit: "day" | "week" | "month" | "year"; count: number; price: number; trialDays: number } = { unit: "day", count: 30, price: PRICE.pro, trialDays: 0 };
   #n = 0;
   #replies = new Map<string, string>();
   #tag: string;
@@ -44,6 +48,25 @@ export class FakeStripe {
   }
 
   // ---- what happens on Stripe's side ----
+  #period(anchor: number, n: number) {
+    const d = new Date(anchor * 1000), { unit, count } = this.plan, day = d.getUTCDate();
+    if (unit === "day" || unit === "week") return anchor + n * count * (unit === "week" ? 7 : 1) * 86400;
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() + n * count * (unit === "year" ? 12 : 1) + 1);
+    d.setUTCDate(0); // the month's last day
+    if (day < d.getUTCDate()) d.setUTCDate(day);
+    return d.getTime() / 1000;
+  }
+  advance() {
+    for (const s of this.subs.values())
+      while (s.status !== "canceled" && s.items.data[0].current_period_end <= this.time()) {
+        if (!s.cancel_at_period_end) this.renew(s, true);
+        else {
+          Object.assign(s, { status: "canceled", ended_at: s.cancel_at });
+          this.#emit("customer.subscription.deleted", s);
+        }
+      }
+  }
   #charge(customer: string, amount: number, metadata: Row, paid: boolean) {
     const id = this.#id("pi");
     const intent = { id, object: "payment_intent", customer, metadata, status: paid ? "succeeded" : "requires_payment_method", amount_received: paid ? amount : 0,
@@ -52,9 +75,9 @@ export class FakeStripe {
     return intent;
   }
   #invoice(sub: Row, reason: string, paid: boolean) {
-    const intent = this.#charge(sub.customer, PRICE.pro, {}, paid);
-    const invoice = { id: this.#id("in"), object: "invoice", customer: sub.customer, created: this.#now(), billing_reason: reason, status: paid ? "paid" : "open", amount_paid: paid ? PRICE.pro : 0,
-      parent: { subscription_details: { subscription: sub.id } }, lines: list([{ period: { start: sub.period_start, end: sub.items.data[0].current_period_end } }]),
+    const intent = this.#charge(sub.customer, this.plan.price, {}, paid);
+    const invoice = { id: this.#id("in"), object: "invoice", customer: sub.customer, created: this.#now(), billing_reason: reason, status: paid ? "paid" : "open", amount_paid: paid ? this.plan.price : 0,
+      parent: { subscription_details: { subscription: sub.id } }, lines: list([{ period: { start: sub.items.data[0].current_period_start, end: sub.items.data[0].current_period_end } }]),
       payments: list([{ payment: { type: "payment_intent", payment_intent: intent.id } }]) };
     this.invoices.set(invoice.id, invoice);
     this.#emit(paid ? "invoice.paid" : "invoice.payment_failed", invoice);
@@ -67,11 +90,14 @@ export class FakeStripe {
     s.payment_status = "paid";
     if (s.mode === "subscription") {
       const start = this.#now();
-      const sub = { id: this.#id("sub"), object: "subscription", customer: s.customer, status: "active", created: start, period_start: start, cancel_at: null, cancel_at_period_end: false,
-        items: list([{ current_period_end: Math.floor(Date.now() / 1000) + 30 * 86400 }]) };
+      const now = this.time(), { trialDays, unit, count, price } = this.plan;
+      const trialEnd = trialDays ? now + trialDays * 86400 : null;
+      const sub = { id: this.#id("sub"), object: "subscription", customer: s.customer, status: trialEnd ? "trialing" : "active", created: start, cancel_at: null, cancel_at_period_end: false,
+        currency: "gbp", start_date: now, billing_cycle_anchor: trialEnd ?? now, trial_start: trialEnd && now, trial_end: trialEnd, canceled_at: null, ended_at: null, cancellation_details: { reason: null }, periods: trialEnd ? 0 : 1,
+        items: list([{ quantity: 1, current_period_start: now, current_period_end: trialEnd ?? this.#period(now, 1), price: { unit_amount: price, recurring: { interval: unit, interval_count: count } } }]) };
       this.subs.set(sub.id, sub);
       this.#emit("customer.subscription.created", sub);
-      this.#invoice(sub, "subscription_create", true);
+      if (!trialEnd) this.#invoice(sub, "subscription_create", true);
     } else this.#charge(s.customer, PRICE.topup, s.metadata_for_intent, true);
     this.#emit("checkout.session.completed", s);
     return true;
@@ -80,18 +106,19 @@ export class FakeStripe {
     this.#charge(customer, PRICE.topup, { kind: "topup", credits: "200" }, true);
   }
   renew(sub: Row, paid: boolean) {
-    sub.period_start = sub.items.data[0].current_period_end;
-    sub.items.data[0].current_period_end += 30 * 86400;
+    const item = sub.items.data[0];
+    item.current_period_start = item.current_period_end;
+    item.current_period_end = this.#period(sub.billing_cycle_anchor, ++sub.periods);
     sub.status = paid ? "active" : "past_due";
     this.#emit("customer.subscription.updated", sub);
     this.#invoice(sub, "subscription_cycle", paid);
   }
   recover(sub: Row) {
     const open = [...this.invoices.values()].reverse().find((i) => i.parent.subscription_details.subscription === sub.id && i.status === "open");
-    if (!open) return;
+    if (!open || sub.status === "canceled") return; // Stripe stops collecting once the subscription is cancelled
     const intent = this.intents.get(open.payments.data[0].payment.payment_intent)!;
-    Object.assign(intent, { status: "succeeded", amount_received: PRICE.pro });
-    Object.assign(open, { status: "paid", amount_paid: PRICE.pro });
+    Object.assign(intent, { status: "succeeded", amount_received: this.plan.price });
+    Object.assign(open, { status: "paid", amount_paid: this.plan.price });
     sub.status = "active";
     this.#emit("invoice.paid", open);
     this.#emit("customer.subscription.updated", sub);
@@ -99,6 +126,8 @@ export class FakeStripe {
   cancelAtEnd(sub: Row, on: boolean) {
     sub.cancel_at_period_end = on;
     sub.cancel_at = on ? sub.items.data[0].current_period_end : null;
+    sub.canceled_at = on ? this.time() : null;
+    sub.cancellation_details = { reason: on ? "cancellation_requested" : null };
     this.#emit("customer.subscription.updated", sub);
   }
   deleteCustomer(id: string) {
@@ -107,7 +136,7 @@ export class FakeStripe {
     this.outbox.push({ id: this.#id("evt"), type: "customer.deleted", created: this.clock, data: { object: { id, object: "customer" } } });
   }
   cancelNow(sub: Row) {
-    sub.status = "canceled";
+    Object.assign(sub, { status: "canceled", ended_at: this.time(), canceled_at: sub.canceled_at ?? this.time(), cancel_at: null, cancellation_details: { reason: "cancellation_requested" } });
     this.#emit("customer.subscription.deleted", sub);
   }
   refund(intent: Row, amount: number) {
@@ -150,6 +179,19 @@ export class FakeStripe {
     if (method === "DELETE" && what === "subscriptions" && this.subs.has(a!) && this.subs.get(a!)!.status !== "canceled") {
       this.cancelNow(this.subs.get(a!)!);
       return ok(this.subs.get(a!)!);
+    }
+    if (method === "POST" && what === "subscriptions" && this.subs.has(a!)) {
+      const sub = this.subs.get(a!)!;
+      if (sub.status === "canceled") return [400, JSON.stringify({ error: { type: "invalid_request_error", message: "A canceled subscription can't be changed" } })];
+      this.cancelAtEnd(sub, form.get("cancel_at_period_end") === "true");
+      return ok(sub);
+    }
+    if (method === "POST" && what === "refunds") {
+      const intent = this.intents.get(form.get("payment_intent")!)!, amount = Number(form.get("amount"));
+      if (intent.latest_charge.amount_refunded + amount > intent.latest_charge.amount) return [400, JSON.stringify({ error: { type: "invalid_request_error", message: "Refund is larger than what is left" } })];
+      this.refund(intent, amount);
+      this.refundRequests++;
+      return ok({ id: this.#id("re"), object: "refund", amount, status: "succeeded" });
     }
     if (what === "checkout" && method === "GET" && b) return ok(this.sessions.get(b)!);
     if (what === "checkout" && method === "GET") return ok(list(mine(this.sessions).filter((s) => !q.get("status") || s.status === q.get("status"))));

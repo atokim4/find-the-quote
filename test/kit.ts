@@ -2,6 +2,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type Stripe from "stripe";
 import type { Stack } from "../dev/stack.ts";
+import { mailbox } from "../functions-src/lib/outbox.ts";
 import type { Deps } from "../functions-src/lib/types.ts";
 
 export const WEBHOOK_SECRET = "whsec_test_only";
@@ -25,14 +26,19 @@ export const fakeEmbed = async (text: string) => {
   return v.map((x) => x / n);
 };
 
-export const makeDeps = (stack: Stack, stripe: Stripe, over: Partial<Deps> = {}): Deps => ({
-  db: createClient(stack.url, stack.serviceKey, { auth: { persistSession: false, autoRefreshToken: false } }),
-  stripe,
-  simulated: null,
-  embed: fakeEmbed,
-  env: { webhookSecret: WEBHOOK_SECRET, sweepSecret: SWEEP_SECRET, proPrice: "price_pro", topupPrice: "price_topup", appUrl: "http://localhost:5173" },
-  ...over,
-});
+export const makeDeps = (stack: Stack, stripe: Stripe, over: Partial<Deps> = {}): Deps => {
+  const db = createClient(stack.url, stack.serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  return {
+    db,
+    stripe,
+    mail: mailbox(db),
+    now: () => Math.floor(Date.now() / 1000),
+    simulated: null,
+    embed: fakeEmbed,
+    env: { webhookSecret: WEBHOOK_SECRET, sweepSecret: SWEEP_SECRET, proPrice: "price_pro", topupPrice: "price_topup", appUrl: "http://localhost:5173", noticeRulesFrom: "2000-01-01" },
+    ...over,
+  };
+};
 
 /** The process dies: nothing after this line runs, and the caller only sees a dropped connection. */
 export class Dropped extends Error {}

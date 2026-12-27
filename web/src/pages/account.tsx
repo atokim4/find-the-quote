@@ -35,7 +35,7 @@ export function AccountPage() {
       </section>
       <section className="block">
         <h2>Delete the account</h2>
-        <p>A running subscription is cancelled first. Then your transcripts, quotes and login are deleted. If a step fails on our side, it is finished automatically.{payments === "stripe_test" && " Stripe keeps its own record of test payments."}</p>
+        <p>A running subscription is cancelled first. Deleting gives no money back by itself: if you are in a cooling-off period, <a href="#/billing/cancel">cancel and get your refund</a> first. Then your transcripts, quotes and login are deleted. If a step fails on our side, it is finished automatically.{payments === "stripe_test" && " Stripe keeps its own record of test payments."}</p>
         <form className="row" onSubmit={(e: FormEvent) => { e.preventDefault(); void remove.start(); }}>
           <label>Type “{PHRASE}”<input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" /></label>
           <Button type="submit" tone="danger" busy={remove.busy} disabled={typed.trim().toLowerCase() !== PHRASE}>Delete my account</Button>

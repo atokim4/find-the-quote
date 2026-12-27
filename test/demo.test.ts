@@ -81,6 +81,24 @@ test("a simulated plan goes through checkout, renewal, a declined card, a new ca
   assert.deepEqual([(await v.account()).plan, (await v.account()).lock_reason], ["free", "ended"]);
 });
 
+test("letting half a year pass brings one reminder, dated seven days before the payment it is about", async () => {
+  const v = await visitor();
+  await v.pay("subscribe");
+  const said = (at: number) => new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", day: "numeric", month: "long", year: "numeric" }).format(at * 1000);
+  for (const reminders of [1, 2]) {
+    assert.equal((await v.step("half_year")).status, 200);
+    const { rows } = await stack.sql.query(`select m.subject, m.body, to_timestamp((n.facts -> 'when' ->> 'at')::bigint)::date - m.sent_at::date as ahead, n.facts -> 'when' ->> 'at' as at
+      from public.mailbox m join public.notices n on n.id = m.id where m.user_id = $1 order by m.sent_at`, [v.user]);
+    assert.deepEqual(rows.map((r) => r.ahead), Array(reminders).fill(7));
+    for (const r of rows) {
+      assert.equal(r.subject, `Reminder: $9 will be taken for Find the quote Pro on ${said(Number(r.at))}`);
+      assert.match(r.body, /at least \$9 every month\./);
+      // A month here is 30 days, and the letter has to say the day the simulated books will use.
+      assert.ok(r.body.includes(`The next payment is on ${said(Number(r.at) + 30 * 86_400)}.`), r.body);
+    }
+  }
+});
+
 test("a simulated message that gets lost is found by the sweep", async () => {
   const v = await visitor();
   const { body } = await v.pay("subscribe", { lose: true });
